@@ -1,5 +1,6 @@
-// talk-desktop — Live Voice v21. Motor por defecto: Codex Live-1 (gpt-live-1, suscripción) con
-// fallback/alternativa Hermes (gpt-realtime-2.1). Sin ventana flotante: botón + popover del botón.
+// talk-desktop — Live Voice v21. Motores: Codex Live-1 (gpt-live-1, suscripción),
+// Hermes (gpt-realtime-2.1) y Gemini Live (WebSocket + clave de Google). Registro de
+// motores en ENGINES; sin ventana flotante: botón + popover del botón.
 // v21: follow-window del bot, delegación endurecida, test de micrófono, transcripción en burbujas iMessage.
 // Config: gear junto al mic → Popover NATIVO del desktop (portal propio, sin clipping) con Selects nativos.
 // Onda: barras reactivas al espectro WebAudio real + fallback a levels de WebRTC getStats — nunca random.
@@ -42,8 +43,22 @@ const voiceOptionLabel = voice => {
   const name = details ? details[0] : voice.charAt(0).toUpperCase() + voice.slice(1)
   return name
 }
-const voiceGroupsFor = engine => {
-  if (engine !== 'codex') return [{ label: 'Hermes', voices: VOICES.map(id => ({ id, label: voiceOptionLabel(id) })).sort((a, b) => a.label.localeCompare(b.label, 'en')) }]
+// Gemini Live prebuilt voices (30). Source: Google, "Configure language and voice"
+// (docs.cloud.google.com/gemini-enterprise-agent-platform/models/live-api/configure-language-voice).
+const GEMINI_VOICES = [
+  'Zephyr', 'Kore', 'Orus', 'Autonoe', 'Umbriel', 'Erinome', 'Laomedeia', 'Schedar', 'Achird', 'Sadachbia',
+  'Puck', 'Fenrir', 'Aoede', 'Enceladus', 'Algieba', 'Algenib', 'Achernar', 'Gacrux', 'Zubenelgenubi', 'Sadaltager',
+  'Charon', 'Leda', 'Callirrhoe', 'Iapetus', 'Despina', 'Rasalgethi', 'Alnilam', 'Pulcherrima', 'Vindemiatrix', 'Sulafat'
+]
+
+// ── engine registry ─────────────────────────────────────────────────────────
+// One entry per voice engine: voices, defaults, picker copy, transport and the
+// backend route that mints the session. Adding an engine means adding an entry
+// (plus its backend route) instead of threading another `engine === 'codex'`
+// branch through the session, preview and settings paths.
+const _hermesVoiceGroups = () => [{ label: 'Hermes', voices: VOICES.map(id => ({ id, label: voiceOptionLabel(id) })).sort((a, b) => a.label.localeCompare(b.label, 'en')) }]
+const _geminiVoiceGroups = () => [{ label: 'Gemini', voices: GEMINI_VOICES.map(id => ({ id: id, label: id })) }]
+const _codexVoiceGroups = () => {
   const groups = new Map()
   for (const id of ALL_V3_VOICES) {
     const language = V3_EXPERIMENTAL_LABELS[id]?.[1] || 'Standard voices (multilingual)'
@@ -61,14 +76,48 @@ const voiceGroupsFor = engine => {
     voices: groups.get(label).sort((a, b) => a.label.localeCompare(b.label, 'en'))
   }))
 }
+const ENGINES = {
+  codex: {
+    id: 'codex', label: 'Codex Live-1 (gpt-live-1)', session: 'codexlive', transport: 'webrtc', preview: true,
+    showLanguageHint: true, defaultVoice: 'cove', voices: ALL_V3_VOICES, groups: _codexVoiceGroups,
+    note: () => tr('Con tu suscripción de Codex — recomendado.', 'On your Codex subscription — recommended.')
+  },
+  hermes: {
+    id: 'hermes', label: 'Hermes (gpt-realtime-2.1)', session: 'realtime', transport: 'webrtc', preview: true,
+    showLanguageHint: false, defaultVoice: 'marin', voices: VOICES, groups: _hermesVoiceGroups,
+    note: () => tr('realtime-2.1 (motor anterior).', 'realtime-2.1 (previous engine).')
+  },
+  gemini: {
+    id: 'gemini', label: 'Gemini Live (gemini-3.8-live)', session: 'gemini', transport: 'websocket', preview: false,
+    showLanguageHint: false, defaultVoice: 'Kore', voices: GEMINI_VOICES, groups: _geminiVoiceGroups,
+    note: () => tr(
+      'Usa tu clave de API de Google en el servidor (GOOGLE_API_KEY o GEMINI_API_KEY). Solo habla: no ejecuta tareas en el chat.',
+      'Uses your Google API key on the server (GOOGLE_API_KEY or GEMINI_API_KEY). Voice only: it does not run tasks in the chat.',
+      'Verwendet deinen Google-API-Schlüssel auf dem Server (GOOGLE_API_KEY oder GEMINI_API_KEY). Nur Stimme: führt keine Aufgaben im Chat aus.')
+  }
+}
+const ENGINE_IDS = ['codex', 'hermes', 'gemini']
+// Older builds persisted 'realtime' for the quota fallback; the picker could not
+// display it. Treat it as an alias of the engine it always meant.
+const ENGINE_ALIASES = { realtime: 'hermes' }
+const normalizeEngine = id => {
+  const key = String(id == null ? '' : id).trim().toLowerCase()
+  return ENGINE_ALIASES[key] || key
+}
+// Unknown non-empty ids kept working through the realtime path before; keep that.
+const engineDef = id => {
+  const key = normalizeEngine(id)
+  return ENGINES[key] || (key ? ENGINES.hermes : ENGINES.codex)
+}
+const voiceGroupsFor = engine => engineDef(engine).groups()
 const voiceLanguageHint = () => tr(
   'La indicación describe la orientación regional de la voz, no su único idioma compatible.',
   'The language label describes the voice’s regional focus, not its only supported language.',
   'Die Sprachangabe beschreibt die regionale Ausrichtung der Stimme, nicht ihre einzige unterstützte Sprache.')
 const effVoiceFor = (engine, stored) => {
+  const def = engineDef(engine)
   const v = String(stored || '')
-  if (engine === 'codex') return ALL_V3_VOICES.indexOf(v) >= 0 ? v : 'cove'
-  return VOICES.indexOf(v) >= 0 ? v : 'marin'
+  return def.voices.indexOf(v) >= 0 ? v : def.defaultVoice
 }
 const SENTINEL_DEFAULT = '__default'
 const SENTINEL_HOST = '__host'
@@ -137,7 +186,13 @@ const DE = {
   'This Codex does not support delegating to your chat (clientManagedHandoffs): update Codex, use delegation=server or the gpt-realtime engine.': 'Diese Codex-Version unterstützt keine Weitergabe an deinen Chat (clientManagedHandoffs): Aktualisiere Codex, verwende delegation=server oder das gpt-realtime-Sprachmodul.',
   'Hang up Live Voice': 'Live Voice beenden', 'Live Voice — click to talk': 'Live Voice — zum Sprechen klicken', 'Unmute microphone': 'Mikrofon einschalten', 'Mute microphone': 'Mikrofon stummschalten',
   'Live transcript': 'Live-Transkript', 'Configure Live Voice (bot, voice, microphone, output)': 'Live Voice konfigurieren (Bot, Stimme, Mikrofon, Ausgabe)', 'You': 'Du', 'Conversation': 'Gespräch', 'hide ▴': 'ausblenden ▴', 'show all ▾': 'alles anzeigen ▾',
-  'The transcript shows up here when you start talking.': 'Das Transkript erscheint hier, sobald du sprichst.', 'new': 'neu'
+  'The transcript shows up here when you start talking.': 'Das Transkript erscheint hier, sobald du sprichst.', 'new': 'neu',
+  'Uses your Google API key on the server (GOOGLE_API_KEY or GEMINI_API_KEY). Voice only: it does not run tasks in the chat.': 'Verwendet deinen Google-API-Schlüssel auf dem Server (GOOGLE_API_KEY oder GEMINI_API_KEY). Nur Stimme: führt keine Aufgaben im Chat aus.',
+  'Gemini Live is not configured: set GOOGLE_API_KEY or GEMINI_API_KEY in the environment of the dashboard.': 'Gemini Live ist nicht konfiguriert: Setze GOOGLE_API_KEY oder GEMINI_API_KEY in der Umgebung des Dashboards.',
+  'Gemini Live could not start the session: ': 'Gemini Live konnte die Sitzung nicht starten: ',
+  'Gemini Live did not confirm the session.': 'Gemini Live hat die Sitzung nicht bestätigt.',
+  'Gemini Live rotates the session; reconnect to continue.': 'Gemini Live erneuert die Sitzung; verbinde dich erneut, um fortzufahren.',
+  'Voice preview is not available for this engine.': 'Die Stimmprobe ist für dieses Sprachmodul nicht verfügbar.'
 }
 const tr = (es, en, de) => LANGUAGE === 'de' ? (de || DE[en] || en) : (EN ? en : es)
 
@@ -590,6 +645,27 @@ function playChime(kind) {
   } catch {}
 }
 
+// ── micrófono (compartido por WebRTC y Gemini Live) ──────────────────────────
+
+async function openMicStream(micId) {
+  const audioC = { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+  if (micId) audioC.deviceId = { exact: micId }
+  try {
+    return await navigator.mediaDevices.getUserMedia({ audio: audioC })
+  } catch (e) {
+    if (micId) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } })
+        pushTranscript('sys', tr('No pude abrir el micrófono elegido; usé el predeterminado del sistema.', 'Could not open the selected mic; using the system default.'))
+        return stream
+      } catch (e2) {
+        throw new Error('MIC: ' + ((e2 && e2.name) || e?.name || '') + tr(' — revisa permisos o prueba otro micrófono en el engranaje', ' — check permissions or try another microphone in the gear menu'))
+      }
+    }
+    throw new Error('MIC: ' + (e?.name || '') + tr(' — revisa permisos o prueba otro micrófono en el engranaje', ' — check permissions or try another microphone in the gear menu'))
+  }
+}
+
 // ── sesión realtime ──────────────────────────────────────────────────────────
 
 async function mintSession(ctx, profile, voice, allowChat) {
@@ -603,34 +679,20 @@ async function mintSession(ctx, profile, voice, allowChat) {
 }
 
 async function startLive(ctx, { profile, voice, micId, outId, engine, log }) {
-  const eng = engine || 'codex'
+  const def = engineDef(engine)
+  // Gemini Live speaks WebSocket + PCM, not WebRTC: it has its own session path.
+  if (def.session === 'gemini') return startGeminiLive(ctx, { profile, voice, micId, outId, log })
   clearTranscript()
   liveAudioMs = 0
   bus.set({ err: '', widget: true, stage: 'mint' })
   log('pidiendo sesión…')
   let sess = null
-  if (eng !== 'codex') {
+  if (def.session !== 'codexlive') {
     sess = await mintSession(ctx, profile, voice, (ctx.storage.get(KEY_CHAT) || '1') !== '0')
     bus.botName = sess.botName || ''
   }
   log('abriendo micrófono…')
-  const audioC = { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
-  if (micId) audioC.deviceId = { exact: micId }
-  let stream
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: audioC })
-  } catch (e) {
-    if (micId) {
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } })
-        pushTranscript('sys', tr('No pude abrir el micrófono elegido; usé el predeterminado del sistema.', 'Could not open the selected mic; using the system default.'))
-      } catch (e2) {
-        throw new Error('MIC: ' + ((e2 && e2.name) || e?.name || '') + tr(' — revisa permisos o prueba otro micrófono en el engranaje', ' — check permissions or try another microphone in the gear menu'))
-      }
-    } else {
-      throw new Error('MIC: ' + (e?.name || '') + tr(' — revisa permisos o prueba otro micrófono en el engranaje', ' — check permissions or try another microphone in the gear menu'))
-    }
-  }
+  const stream = await openMicStream(micId)
   log('mic OK')
   bus.set({ live: true, stage: 'offering', micLevel: 0, remoteLevel: 0 })
 
@@ -726,7 +788,7 @@ async function startLive(ctx, { profile, voice, micId, outId, engine, log }) {
   const offer = await pc.createOffer()
   await pc.setLocalDescription(offer)
   let codexSession = null
-  if (eng === 'codex') {
+  if (def.session === 'codexlive') {
     const r2 = await ctx.rest('/codexlive/session', {
       method: 'POST',
       body: { language: LANGUAGE, profile: profile || null, voice: voice || 'cove', offer: offer.sdp },
@@ -839,7 +901,7 @@ async function startLive(ctx, { profile, voice, micId, outId, engine, log }) {
     } catch {}
     try { audioEl && audioEl.pause() } catch {}
     try { stream.getTracks().forEach(t => t.stop()) } catch {}
-    try { if (eng === 'codex' && codexSession && codexSession.threadId) ctx.rest('/codexlive/stop', { method: 'POST', body: { threadId: codexSession.threadId }, timeoutMs: 8000 }).catch(() => {}) } catch {}
+    try { if (def.session === 'codexlive' && codexSession && codexSession.threadId) ctx.rest('/codexlive/stop', { method: 'POST', body: { threadId: codexSession.threadId }, timeoutMs: 8000 }).catch(() => {}) } catch {}
     try { pc.close() } catch {}
     try { audioCtx.close() } catch {}
     _liveRefs = null
@@ -847,6 +909,303 @@ async function startLive(ctx, { profile, voice, micId, outId, engine, log }) {
     _botSpeakingSince = 0
     bus.set({ live: false, stage: 'idle', micLevel: 0, remoteLevel: 0, widget: false, muted: false })
   }
+  return {
+    close: () => { try { ctl.close && ctl.close() } catch {} },
+    toggleMute: () => { try { return ctl.toggleMute() } catch {} return false }
+  }
+}
+
+// ── Gemini Live (WebSocket + PCM) ────────────────────────────────────────────
+//
+// Google's Live API is not WebRTC: the client holds one WebSocket, sends base64
+// PCM16 @16 kHz in `realtimeInput.audio`, and plays base64 PCM16 from
+// `serverContent.modelTurn.parts[].inlineData` (the sample rate comes from the
+// part's mimeType). Auth is a short-lived ephemeral token minted by the backend
+// (`POST /gemini/session`); the API key never reaches the renderer.
+// Docs: aistudio.google.com/docs/live-api/get-started-websocket
+//       aistudio.google.com/docs/live-api/ephemeral-tokens
+
+const GEMINI_PCM_IN_RATE = 16000
+const GEMINI_PCM_OUT_RATE = 24000
+
+// Capture worklet: resamples the mic to `target` Hz and posts 30 ms Int16 frames.
+const GEMINI_CAPTURE_SRC = `class TalkPcmCapture extends AudioWorkletProcessor {
+  constructor(options) {
+    super()
+    const opts = (options && options.processorOptions) || {}
+    this.target = opts.target || 16000
+    this.acc = []
+    this.peak = 0
+    this.pos = 0
+  }
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0]
+    if (!ch) return true
+    const step = sampleRate / this.target
+    let pos = this.pos
+    while (pos < ch.length) {
+      const i = Math.floor(pos)
+      const f = pos - i
+      const a = ch[i] || 0
+      const b = ch[i + 1] != null ? ch[i + 1] : a
+      const s = a + (b - a) * f
+      this.acc.push(s)
+      const m = s < 0 ? -s : s
+      if (m > this.peak) this.peak = m
+      pos += step
+    }
+    this.pos = pos - ch.length
+    while (this.acc.length >= 480) {
+      const frame = this.acc.splice(0, 480)
+      const pcm = new Int16Array(frame.length)
+      for (let i = 0; i < frame.length; i++) {
+        const v = Math.max(-1, Math.min(1, frame[i]))
+        pcm[i] = v < 0 ? v * 0x8000 : v * 0x7fff
+      }
+      this.port.postMessage({ pcm: pcm.buffer, peak: this.peak }, [pcm.buffer])
+      this.peak = 0
+    }
+    return true
+  }
+}
+registerProcessor('talk-pcm-capture', TalkPcmCapture)`
+
+function _b64FromBuffer(buf) {
+  const bytes = new Uint8Array(buf)
+  let out = ''
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    out += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000))
+  }
+  return btoa(out)
+}
+
+function _pcmBytes(b64) {
+  const bin = atob(String(b64 || ''))
+  const out = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+  return out
+}
+
+async function startGeminiLive(ctx, { profile, voice, micId, outId, log }) {
+  clearTranscript()
+  liveAudioMs = 0
+  bus.set({ err: '', widget: true, stage: 'mint' })
+  const sessionBody = { language: LANGUAGE, profile: profile || null, voice: voice || '' }
+  const sess = await ctx.rest('/gemini/session', { method: 'POST', body: sessionBody, timeoutMs: 30000 })
+  if (!sess || !sess.wsUrl) throw new Error(tr('Gemini Live no pudo iniciar la sesión: ', 'Gemini Live could not start the session: ') + 'no wsUrl')
+  bus.botName = sess.botName || bus.botName || ''
+  log('sesión gemini lista')
+  const stream = await openMicStream(micId)
+  const micCtx = new (window.AudioContext || window.webkitAudioContext)()
+  if (micCtx.state === 'suspended') { try { await micCtx.resume() } catch {} }
+  const outCtx = new (window.AudioContext || window.webkitAudioContext)()
+  const dest = outCtx.createMediaStreamDestination()
+  const analyserOut = outCtx.createAnalyser(); analyserOut.fftSize = 256
+  // el analyser alimenta la barra sin sonar por sí mismo
+  const sink = outCtx.createGain(); sink.gain.value = 0
+  analyserOut.connect(sink); sink.connect(dest)
+  const audioEl = new Audio()
+  audioEl.srcObject = dest.stream
+  audioEl.autoplay = true
+  if (outId && audioEl.setSinkId) audioEl.setSinkId(outId).catch(e => log('salida: ' + e.message))
+  audioEl.play().catch(() => log('click para reproducir audio'))
+
+  const ws = new WebSocket(sess.wsUrl)
+  ws.binaryType = 'arraybuffer'
+  _liveRefs = { pc: null, audioEl, ctx, ws }
+  const send = obj => { try { if (ws.readyState === 1) ws.send(JSON.stringify(obj)) } catch {} }
+  const sources = new Set()
+  let playAt = 0
+  let closed = false
+  let connectedAt = 0
+  let setupDone = false
+  let mutedNow = false
+  let capture = null
+  let meterLoop = null
+
+  let resolveSetup = () => {}
+  let rejectSetup = () => {}
+  const setupP = new Promise((res, rej) => { resolveSetup = res; rejectSetup = rej })
+  const setupTimer = setTimeout(() => {
+    rejectSetup(new Error(tr('Gemini Live no confirmó la sesión.', 'Gemini Live did not confirm the session.')))
+  }, 20000)
+
+  function stopSources() {
+    for (const node of sources) { try { node.stop() } catch {} }
+    sources.clear()
+    playAt = 0
+    bus.set({ spkBot: false, remoteLevel: 0 })
+  }
+
+  function playPcm(b64, mime) {
+    try {
+      const rate = Number((/rate=(\d+)/.exec(String(mime || '')) || [])[1]) || GEMINI_PCM_OUT_RATE
+      const bytes = _pcmBytes(b64)
+      const n = Math.floor(bytes.length / 2)
+      if (!n) return
+      const buf = outCtx.createBuffer(1, n, rate)
+      const ch = buf.getChannelData(0)
+      for (let i = 0; i < n; i++) {
+        const s = ((bytes[i * 2] | (bytes[i * 2 + 1] << 8)) << 16) >> 16
+        ch[i] = s / 32768
+      }
+      const node = outCtx.createBufferSource()
+      node.buffer = buf
+      node.connect(dest)
+      node.connect(analyserOut)
+      sources.add(node)
+      node.onended = () => { try { sources.delete(node) } catch {} }
+      const at = Math.max(outCtx.currentTime + 0.05, playAt)
+      node.start(at)
+      playAt = at + buf.duration
+      if (!bus.spkBot) bus.set({ spkBot: true })
+    } catch {}
+  }
+
+  function onServerContent(sc) {
+    if (!sc) return
+    if (sc.interrupted) { stopSources(); return }
+    const parts = (sc.modelTurn && Array.isArray(sc.modelTurn.parts)) ? sc.modelTurn.parts : []
+    for (const part of parts) {
+      const inline = part && part.inlineData
+      if (inline && inline.data) playPcm(inline.data, inline.mimeType)
+    }
+    if (sc.inputTranscription && sc.inputTranscription.text) pushUserDelta(sc.inputTranscription.text)
+    if (sc.outputTranscription && sc.outputTranscription.text) pushTranscript('bot', sc.outputTranscription.text)
+    if (sc.turnComplete) bus.set({ spkBot: false })
+  }
+
+  function cleanup() {
+    if (closed) return
+    closed = true
+    try { clearTimeout(setupTimer) } catch {}
+    try { disposeLoop(meterLoop) } catch {}
+    try { stopSources() } catch {}
+    try { capture && capture.node.port.close() } catch {}
+    try { capture && capture.src.disconnect() } catch {}
+    try { stream.getTracks().forEach(t => t.stop()) } catch {}
+    try { ws.close() } catch {}
+    try { audioEl.pause() } catch {}
+    try { micCtx.close() } catch {}
+    try { outCtx.close() } catch {}
+    if (connectedAt) {
+      playChime('hangup')
+      try {
+        const durMs = Date.now() - connectedAt
+        if (durMs > 4000) ctx.rest('/voice/usage/report', { method: 'POST', body: { durationMs: Math.round(durMs), audioMs: Math.round(liveAudioMs || 0) }, timeoutMs: 8000 }).catch(() => {})
+      } catch {}
+    }
+    _liveRefs = null
+    bus.set({ live: false, stage: 'idle', micLevel: 0, remoteLevel: 0, widget: false, muted: false })
+  }
+
+  const ctl = {
+    close: cleanup,
+    toggleMute: () => {
+      mutedNow = !mutedNow
+      bus.set({ muted: mutedNow })
+      pushTranscript('sys', mutedNow ? tr('Micrófono silenciado', 'Microphone muted') : tr('Micrófono activo', 'Microphone on'))
+      return mutedNow
+    }
+  }
+
+  ws.onopen = () => {
+    log('gemini ws abierto')
+    // The token is locked to a server-side setup; the protocol still wants a setup
+    // frame first, so send the model the token was minted for.
+    send({ setup: { model: sess.model } })
+  }
+  ws.onmessage = ev => {
+    let msg = null
+    try { msg = JSON.parse(typeof ev.data === 'string' ? ev.data : '') } catch { return }
+    if (!msg) return
+    if (msg.setupComplete) {
+      setupDone = true
+      clearTimeout(setupTimer)
+      connectedAt = Date.now()
+      playChime('connect')
+      bus.set({ live: true, stage: 'connected' })
+      resolveSetup()
+      return
+    }
+    if (msg.serverContent) { onServerContent(msg.serverContent); return }
+    if (msg.goAway) {
+      pushTranscript('sys', tr('Gemini Live renueva la sesión; vuelve a conectarte para seguir.', 'Gemini Live rotates the session; reconnect to continue.'))
+      return
+    }
+    if (msg.error) {
+      const m = (msg.error && (msg.error.message || msg.error.status)) || ''
+      if (m) pushTranscript('sys', 'error: ' + String(m).slice(0, 160))
+    }
+  }
+  ws.onerror = () => {
+    if (!setupDone) rejectSetup(new Error(tr('conexión perdida (failed)', 'connection lost (failed)')))
+  }
+  ws.onclose = () => {
+    clearTimeout(setupTimer)
+    if (!setupDone) {
+      rejectSetup(new Error(tr('conexión perdida (failed)', 'connection lost (failed)')))
+      cleanup()
+      return
+    }
+    cleanup()
+  }
+
+  try {
+    const blob = new Blob([GEMINI_CAPTURE_SRC], { type: 'text/javascript' })
+    const url = URL.createObjectURL(blob)
+    try { await micCtx.audioWorklet.addModule(url) } finally { try { URL.revokeObjectURL(url) } catch {} }
+    const node = new AudioWorkletNode(micCtx, 'talk-pcm-capture', { processorOptions: { target: GEMINI_PCM_IN_RATE } })
+    const src = micCtx.createMediaStreamSource(stream)
+    const quiet = micCtx.createGain(); quiet.gain.value = 0
+    src.connect(node); node.connect(quiet); quiet.connect(micCtx.destination)
+    node.port.onmessage = ev => {
+      const data = ev.data || {}
+      bus.micLevel = mutedNow ? 0 : Math.min(1, (Number(data.peak) || 0) * 3)
+      if (mutedNow || !data.pcm) return
+      send({ realtimeInput: { audio: { data: _b64FromBuffer(data.pcm), mimeType: 'audio/pcm;rate=' + GEMINI_PCM_IN_RATE } } })
+    }
+    capture = { node, src, quiet }
+  } catch (e) {
+    cleanup()
+    throw new Error(tr('No se pudo abrir el micrófono: ', 'Could not open the microphone: ') + String((e && e.message) || e))
+  }
+
+  const bufR = new Uint8Array(analyserOut.frequencyBinCount)
+  const tdR = new Uint8Array(analyserOut.fftSize)
+  let lastEmit = 0
+  meterLoop = makeLoop(() => {
+    if (closed) return
+    let r = 0
+    const remBands = [0, 0, 0, 0, 0, 0]
+    try {
+      analyserOut.getByteFrequencyData(bufR)
+      const nb = remBands.length
+      const step = Math.max(1, Math.floor(bufR.length / nb))
+      for (let i = 0; i < nb; i++) {
+        let s = 0
+        for (let j = 0; j < step; j++) s += bufR[i * step + j] || 0
+        remBands[i] = s / step / 255
+        if (remBands[i] > r) r = remBands[i]
+      }
+      analyserOut.getByteTimeDomainData(tdR)
+      let acc = 0
+      for (let i = 0; i < tdR.length; i++) { const v = (tdR[i] - 128) / 128; acc += v * v }
+      r = Math.min(1, Math.max(r, Math.sqrt(acc / tdR.length) * 3.2))
+    } catch {}
+    bus.remoteLevel = r
+    bus.remBands = remBands
+    const now = performance.now()
+    if (now - lastEmit > 200) { lastEmit = now; bus.emit() }
+  }, 24)
+
+  try {
+    await setupP
+  } catch (e) {
+    cleanup()
+    throw e
+  }
+  log('en vivo')
   return {
     close: () => { try { ctl.close && ctl.close() } catch {} },
     toggleMute: () => { try { return ctl.toggleMute() } catch {} return false }
@@ -968,7 +1327,8 @@ function _pvPlay(url, outId) {
 }
 
 async function _pvGenerate(ctx, { engine, voice, profile, micId, outId }) {
-  const eng = engine || 'codex'
+  const def = engineDef(engine)
+  if (!def.preview) throw new Error(tr('La prueba de voz no está disponible para este motor.', 'Voice preview is not available for this engine.'))
   const sc = { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
   if (micId) sc.deviceId = { exact: micId }
   const stream = await navigator.mediaDevices.getUserMedia({ audio: sc })
@@ -980,7 +1340,7 @@ async function _pvGenerate(ctx, { engine, voice, profile, micId, outId }) {
   const offer = await pc.createOffer()
   await pc.setLocalDescription(offer)
   let threadId = null
-  if (eng === 'codex') {
+  if (def.session === 'codexlive') {
     const r = await ctx.rest('/codexlive/session', { method: 'POST', body: { language: LANGUAGE, profile: profile || null, voice, offer: offer.sdp }, timeoutMs: 120000 })
     if (!r || !r.answer) throw new Error(tr('muestra: sin SDP de respuesta', 'sample: no answer SDP'))
     threadId = r.threadId || null
@@ -995,7 +1355,7 @@ async function _pvGenerate(ctx, { engine, voice, profile, micId, outId }) {
     if (!res.ok) throw new Error(tr('muestra: offer ', 'sample: offer ') + res.status)
     await pc.setRemoteDescription({ type: 'answer', sdp: await res.text() })
   }
-  _pvSession = { key: eng + ':' + voice, stream, pc, rec: null, timer: null, ctxRef: ctx, threadId }
+  _pvSession = { key: def.id + ':' + voice, stream, pc, rec: null, timer: null, ctxRef: ctx, threadId }
   await new Promise((resolve, reject) => {
     const t0 = Date.now()
     const iv = setInterval(() => {
@@ -1010,7 +1370,7 @@ async function _pvGenerate(ctx, { engine, voice, profile, micId, outId }) {
       'Di en voz alta exactamente esta frase, sin agregar nada más ni saludar: «Hola, esta es la voz ' + voice + ', así sueno cuando hablamos.»',
       'Say out loud exactly this sentence, adding nothing else: "Hi, this is voice ' + voice + ', this is how I sound when we talk."')
   try {
-    if (eng === 'codex') {
+    if (def.session === 'codexlive') {
       dc.send(JSON.stringify({ type: 'session.context.append', content: [{ type: 'input_text', text: phrase }] }))
     } else {
       dc.send(JSON.stringify({ type: 'conversation.item.create', item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: phrase }] } }))
@@ -1060,7 +1420,7 @@ async function _pvGenerate(ctx, { engine, voice, profile, micId, outId }) {
     try { cur.timer && clearTimeout(cur.timer) } catch {}
     _pvSession = null
   }
-  _pvCache = { key: eng + ':' + voice, url }
+  _pvCache = { key: def.id + ':' + voice, url }
   _pvPlay(url, outId)
   return url
 }
@@ -1073,7 +1433,7 @@ function ConfigForm({ ctx, dense = false }) {
   const [micId, setMicId] = useState(() => ctx.storage.get(KEY_MIC) || '')
   const [outId, setOutId] = useState(() => ctx.storage.get(KEY_OUT) || '')
   const [chatWork, setChatWork] = useState(() => (ctx.storage.get(KEY_CHAT) || '1') !== '0')
-  const [engine, setEngine] = useState(() => ctx.storage.get(KEY_ENGINE) || 'codex')
+  const [engine, setEngine] = useState(() => engineDef(ctx.storage.get(KEY_ENGINE)).id)
   const [micTest, setMicTest] = useState({ on: false, err: '' })
   const [pvVoice, setPvVoice] = useState({ state: 'idle', voice: '' })
   const micBarRef = useRef(null)
@@ -1101,7 +1461,7 @@ function ConfigForm({ ctx, dense = false }) {
   const runPreview = async () => {
     if (bus.live) { try { sdk.host && sdk.host.notifyError && sdk.host.notifyError(tr('Colgá la llamada activa antes de probar voces.', 'Hang up the active call before testing voices.'), 'Live Voice') } catch {} return }
     if (pvVoice.state === 'load') return
-    const eng = engine || 'codex'
+    const eng = engineDef(engine).id
     const v = effVoiceFor(eng, voice)
     if (_pvCache && _pvCache.key === eng + ':' + v) {
       _pvPlay(_pvCache.url, outId || '')
@@ -1204,13 +1564,10 @@ function ConfigForm({ ctx, dense = false }) {
       jsxs(Select, { value: engine, onValueChange: setEngine, children: [
         jsx(SelectTrigger, { style: trigStyle, children: jsx(SelectValue, { style: valStyle }) }),
         jsxs(SelectContent, { children: [
-          jsx(SelectItem, { value: 'codex', children: opt('Codex Live-1 (gpt-live-1)') }),
-          jsx(SelectItem, { value: 'hermes', children: opt('Hermes (gpt-realtime-2.1)') })
+          ...ENGINE_IDS.map(id => jsx(SelectItem, { value: id, children: opt(ENGINES[id].label) }, 'engine-' + id))
         ] })
       ] }),
-      jsx('div', { style: { fontSize: 10, color: 'var(--ui-text-tertiary, #a1a1aa)', marginTop: -2, marginBottom: 2 }, children: engine === 'codex'
-        ? tr('Con tu suscripción de Codex — recomendado.', 'On your Codex subscription — recommended.')
-        : tr('realtime-2.1 (motor anterior).', 'realtime-2.1 (previous engine).') })
+      jsx('div', { style: { fontSize: 10, color: 'var(--ui-text-tertiary, #a1a1aa)', marginTop: -2, marginBottom: 2 }, children: engineDef(engine).note() })
     ] }),
     jsxs('div', { style: field, children: [
       jsx('div', { style: label, children: tr('Voz', 'Voice') }),
@@ -1221,7 +1578,7 @@ function ConfigForm({ ctx, dense = false }) {
           ...group.voices.map(({ id, label }) => jsx(SelectItem, { value: id, children: label }, id))
         ] }, 'group-' + group.label)) })
       ] }),
-      engine === 'codex' && jsx('div', { style: { fontSize: 11, color: 'var(--ui-text-tertiary)', marginTop: 4 }, children: voiceLanguageHint() }),
+      engineDef(engine).showLanguageHint && jsx('div', { style: { fontSize: 11, color: 'var(--ui-text-tertiary)', marginTop: 4 }, children: voiceLanguageHint() }),
       jsxs('div', { style: { display: 'none', alignItems: 'center', gap: 8, marginTop: 6 }, children: [   // preview desactivado por ahora
         jsx(Button, {
           variant: 'secondary', size: 'sm', onClick: runPreview, style: { flexShrink: 0 },
@@ -1638,17 +1995,20 @@ function ComposerLiveButton({ ctx }) {
     if (busy || bus.live) return
     try { window.__talkLiveHandle?.close() } catch {}
     const effProfile = profile === '__host' ? '' : (profile || autoBot())
-    const eng = ctx.storage.get(KEY_ENGINE) || 'codex'
+    const eng = engineDef(ctx.storage.get(KEY_ENGINE)).id
     const vv = effVoiceFor(eng, ctx.storage.get(KEY_VOICE) || '')
     setBusy(true)
     try {
       window.__talkLiveHandle = await startLive(ctx, { profile: effProfile, voice: vv, micId, outId, engine: eng, log: () => {} })
     } catch (e) {
       let m = backendHint(String(e?.message || e))
+      if (m.indexOf('ENGINE_NOT_CONFIGURED') >= 0) {
+        m = tr('Gemini Live no está configurado: define GOOGLE_API_KEY o GEMINI_API_KEY en el entorno del dashboard.', 'Gemini Live is not configured: set GOOGLE_API_KEY or GEMINI_API_KEY in the environment of the dashboard.')
+      }
       if (m.indexOf('LIVE_SIN_QUOTA') >= 0) {
         m = m.replace('LIVE_SIN_QUOTA: ', '')
         try {
-          ctx.storage.set(KEY_ENGINE, 'realtime')
+          ctx.storage.set(KEY_ENGINE, 'hermes')
           pushTranscript('sys', tr('Plan semanal sin quota: motor cambiado a gpt-realtime-2.1 — prueba de nuevo.', 'Weekly plan out of quota: engine switched to gpt-realtime-2.1 — try again.'))
         } catch {}
       }

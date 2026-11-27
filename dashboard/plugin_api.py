@@ -5,8 +5,10 @@ que el browser tab no tiene: identity por BOT (SOUL.md del profile del VPS)
 y gestión de la sesión Codex OAuth (estado, login device-code, logout).
 
 Routes (mounted at /api/plugins/talk-desktop/):
-  GET  /status              → auth codex ok? profile list? modelo/voz configuradas?
+  GET  /status              → auth codex ok? profile list? modelo/voz configuradas? engines
+  GET  /engines             → registro de motores de voz (codex, hermes, gemini) sin secretos
   POST /session             → {profile?, voice?} → descriptor efímero (to_wire)
+  POST /gemini/session      → {profile?, voice?, language?} → token efímero + URL WebSocket de Gemini Live
   GET  /codex/status        → estado de la sesión Codex (sin secretos) + login en curso
   POST /codex/login/start   → inicia `codex login --device-auth` (URL + código para el usuario)
   POST /codex/login/cancel  → cancela un login pendiente
@@ -235,6 +237,262 @@ def _resolve_voice(requested: str | None) -> str:
         return talk_config.voice() or "marin"
     except Exception:  # noqa: BLE001
         return "marin"
+
+
+# ── voice engine registry ────────────────────────────────────────────────────
+#
+# One entry per engine. `session` names the negotiation lane, `transport` its wire
+# (WebRTC for codex/hermes, WebSocket for Gemini), `voices` is the accepted set
+# (None = the desktop client owns that list), `credential_env` names the env vars
+# an engine needs. Adding an engine means adding an entry plus its mint route:
+# no caller should ever compare against a hardcoded engine name again.
+#
+# Gemini contract sources (read 2026-11-27, not from memory):
+#  - ephemeral token: POST https://generativelanguage.googleapis.com/v1beta/auth_tokens
+#    with header `x-goog-api-key`; body `uses`, `expireTime`, `newSessionExpireTime`,
+#    `bidiGenerateContentSetup`; response `name` is the token.
+#    https://aistudio.google.com/api-reference/generate-content/create-token
+#    https://aistudio.google.com/docs/live-api/ephemeral-tokens
+#  - WebSocket: wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage
+#    .v1beta.GenerativeService.BidiGenerateContentConstrained?access_token=...
+#    https://aistudio.google.com/docs/live-api/get-started-websocket
+#  - voices / language codes / setup fields:
+#    https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/live-api/configure-language-voice
+_ENGINES: dict[str, dict] = {
+    "codex": {
+        "id": "codex",
+        "label": "Codex Live-1 (gpt-live-1)",
+        "transport": "webrtc",
+        "session": "codexlive",
+        "model": None,
+        "voices": None,  # the desktop client owns the Codex voice list
+        "default_voice": "cove",
+        "credential_env": (),
+    },
+    "hermes": {
+        "id": "hermes",
+        "label": "Hermes (gpt-realtime-2.1)",
+        "transport": "webrtc",
+        "session": "realtime",
+        "model": None,
+        "voices": ["alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar"],
+        "default_voice": "marin",
+        "credential_env": (),  # Hermes signs this lane itself
+    },
+    "gemini": {
+        "id": "gemini",
+        "label": "Gemini Live (gemini-3.8-live)",
+        "transport": "websocket",
+        "session": "gemini",
+        "model": "gemini-3.8-live",
+        "voices": [
+            "Zephyr", "Kore", "Orus", "Autonoe", "Umbriel", "Erinome", "Laomedeia", "Schedar", "Achird", "Sadachbia",
+            "Puck", "Fenrir", "Aoede", "Enceladus", "Algieba", "Algenib", "Achernar", "Gacrux", "Zubenelgenubi", "Sadaltager",
+            "Charon", "Leda", "Callirrhoe", "Iapetus", "Despina", "Rasalgethi", "Alnilam", "Pulcherrima", "Vindemiatrix", "Sulafat",
+        ],
+        "default_voice": "Kore",
+        "credential_env": ("GOOGLE_API_KEY", "GEMINI_API_KEY"),
+    },
+}
+
+# Alias kept for the old quota fallback that persisted engine "realtime".
+_ENGINE_ALIASES = {"realtime": "hermes"}
+
+_GEMINI_AUTH_TOKENS_URL = "https://generativelanguage.googleapis.com/v1beta/auth_tokens"
+_GEMINI_LIVE_WS_URL = (
+    "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage"
+    ".v1beta.GenerativeService.BidiGenerateContentConstrained"
+)
+_GEMINI_LANGUAGE_CODES = {"en": "en-US", "es": "es-US", "de": "de-DE"}
+
+
+class EngineNotConfigured(RuntimeError):
+    """An engine needs a credential this host does not have.
+
+    The message names the env var(s) and never carries a secret, so it is safe to
+    log and to return to the renderer.
+    """
+
+    def __init__(self, engine: str, env_vars) -> None:
+        self.engine = engine
+        self.env_vars = tuple(env_vars)
+        super().__init__(
+            f"ENGINE_NOT_CONFIGURED: the {engine} voice engine needs an API key. "
+            f"Set {' or '.join(self.env_vars)} in the environment of the process "
+            f"running the Hermes dashboard, then restart it."
+        )
+
+
+def _normalize_engine(engine_id: str | None) -> str:
+    key = str(engine_id or "").strip().lower()
+    return _ENGINE_ALIASES.get(key, key)
+
+
+def _engine_configured(engine_id: str | None) -> bool:
+    """True when the engine can mint a session on this host (no network needed)."""
+    spec = _ENGINES.get(_normalize_engine(engine_id)) or {}
+    env_vars = spec.get("credential_env") or ()
+    if not env_vars:
+        return True
+    return any((os.environ.get(name) or "").strip() for name in env_vars)
+
+
+def engine_descriptor(engine_id: str | None) -> dict:
+    """Secret-free public view of one engine (used by /status, /engines and tests)."""
+    key = _normalize_engine(engine_id)
+    spec = _ENGINES.get(key) or _ENGINES["codex"]
+    voices = spec.get("voices")
+    return {
+        "id": spec["id"],
+        "label": spec["label"],
+        "transport": spec["transport"],
+        "session": spec["session"],
+        "model": spec.get("model") or talk_config.talk_model(),
+        "voices": list(voices) if voices is not None else None,
+        "defaultVoice": spec["default_voice"],
+        "credentialEnv": list(spec.get("credential_env") or ()),
+        "configured": _engine_configured(spec["id"]),
+    }
+
+
+def _redact(text: str, secret: str) -> str:
+    """Never let a credential ride out inside an error message."""
+    out = str(text)
+    if secret:
+        out = out.replace(secret, "***")
+    return out
+
+
+def _gemini_api_key() -> tuple[str, str]:
+    """Return (env_var_name, key) for Gemini Live.
+
+    Reads GOOGLE_API_KEY first, then GEMINI_API_KEY. Raises EngineNotConfigured
+    before any request is built, so a host without a key never talks to Google.
+    """
+    for name in _ENGINES["gemini"]["credential_env"]:
+        value = (os.environ.get(name) or "").strip()
+        if value:
+            return name, value
+    raise EngineNotConfigured("gemini", _ENGINES["gemini"]["credential_env"])
+
+
+def _gemini_model() -> str:
+    # GEMINI_LIVE_MODEL is an operator override; the default is the model named in
+    # Google's current Live API docs (configure-language-voice, updated 2026-11-20).
+    return (os.environ.get("GEMINI_LIVE_MODEL") or "").strip() or _ENGINES["gemini"]["model"]
+
+
+def _gemini_language_code(language: str | None) -> str:
+    return _GEMINI_LANGUAGE_CODES.get(_normalize_language(language), "en-US")
+
+
+def _iso_utc(epoch: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
+
+
+def _gemini_token_request(voice: str, language: str = "en", instructions: str = "") -> dict:
+    """Body for POST /v1beta/auth_tokens (docs: create-token, ephemeral-tokens).
+
+    Locking `bidiGenerateContentSetup` inside the token keeps the model, voice,
+    modalities and system instruction on the server: the renderer only ever gets
+    the short-lived token (`uses: 1`, 30 min of messages, 1 min to start).
+    """
+    return {
+        "uses": 1,
+        "expireTime": _iso_utc(time.time() + 30 * 60),
+        "newSessionExpireTime": _iso_utc(time.time() + 60),
+        "bidiGenerateContentSetup": {
+            "model": f"models/{_gemini_model()}",
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}},
+                    "languageCode": _gemini_language_code(language),
+                },
+            },
+            "systemInstruction": {"parts": [{"text": instructions}]},
+            "inputAudioTranscription": {},
+            "outputAudioTranscription": {},
+        },
+    }
+
+
+def _gemini_ws_url(token: str) -> str:
+    from urllib.parse import quote
+
+    return f"{_GEMINI_LIVE_WS_URL}?access_token={quote(str(token), safe='')}"
+
+
+def _gemini_post_json(url: str, payload: dict, api_key: str, timeout: float = 20.0) -> dict:
+    """POST JSON with `x-goog-api-key`, without following redirects.
+
+    Hermes' Codex lane never follows redirects (a redirect could send the credential
+    somewhere else); the Gemini lane keeps the same posture. Error text is scrubbed
+    of the key before it becomes an exception.
+    """
+    import urllib.error
+    import urllib.request
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+            return None
+
+    body = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+    )
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", "replace")[:300]
+        except Exception:  # noqa: BLE001
+            pass
+        raise RuntimeError(_redact(f"Gemini auth_tokens failed ({exc.code}): {detail}", api_key)) from None
+    except urllib.error.URLError as exc:
+        raise RuntimeError(_redact(f"Gemini auth_tokens unreachable: {exc.reason}", api_key)) from None
+
+
+def _gemini_session_descriptor(profile: str | None, voice: str, language: str | None = "en") -> dict:
+    """Mint an ephemeral Live API token and return only what the renderer needs.
+
+    The API key stays here: the token is restricted to one session and locked to a
+    server-built setup. Without a key this raises EngineNotConfigured before the
+    first network call.
+    """
+    env_name, api_key = _gemini_api_key()
+    language = _normalize_language(language)
+    document = _gemini_post_json(
+        _GEMINI_AUTH_TOKENS_URL,
+        _gemini_token_request(voice, language, _codexlive_persona(profile, language)),
+        api_key,
+    )
+    token = str((document or {}).get("name") or "").strip()
+    if not token:
+        raise RuntimeError("Gemini auth_tokens returned no token")
+    return {
+        "model": _gemini_model(),
+        "voice": voice,
+        "wsUrl": _gemini_ws_url(token),
+        "expiresInSeconds": 30 * 60,
+        "credentialEnv": env_name,
+    }
+
+
+def _resolve_gemini_voice(requested: str | None) -> str:
+    voice = str(requested or "").strip()
+    if not voice:
+        return _ENGINES["gemini"]["default_voice"]
+    for name in _ENGINES["gemini"]["voices"]:
+        if name.lower() == voice.lower():
+            return name
+    raise HTTPException(status_code=400, detail=f"voice '{voice}' is not a Gemini Live voice")
 
 
 _SEND_TO_CHAT_DESC = (
@@ -587,7 +845,13 @@ if router is not None:
             "model": talk_config.talk_model(),
             "voices": list(talk_config.OPENAI_REALTIME_VOICES),
             "bots": _list_bots(),
+            "engines": [engine_descriptor(key) for key in _ENGINES],
         }
+
+    @router.get("/engines")
+    async def engines() -> dict:
+        """Every voice engine with its transport, voices and whether it is configured."""
+        return {"ok": True, "engines": [engine_descriptor(key) for key in _ENGINES]}
 
     @router.post("/session")
     async def create_session(request: Request) -> dict:
@@ -627,6 +891,39 @@ if router is not None:
             **descriptor.to_wire(),
             "authSource": auth.source,
             "voiceMode": "native",
+        }
+
+    @router.post("/gemini/session")
+    async def gemini_session(request: Request) -> dict:
+        """Mint a Gemini Live session: ephemeral token + WebSocket URL.
+
+        The Google API key never leaves this process. Without one the route answers
+        503 with `ENGINE_NOT_CONFIGURED` naming the env var, and no outbound request
+        is made (the key check runs before the token request is built).
+        """
+        body = {}
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = {}
+        profile = str(body.get("profile") or "").strip() or None
+        if profile and _profile_home(profile) is None:
+            raise HTTPException(status_code=400, detail=f"perfil '{profile}' no existe")
+        voice = _resolve_gemini_voice(body.get("voice"))
+        try:
+            descriptor = await asyncio.to_thread(
+                _gemini_session_descriptor, profile, voice, body.get("language")
+            )
+        except EngineNotConfigured as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=str(exc)[:300]) from exc
+        return {
+            "ok": True,
+            "engine": "gemini",
+            "profile": profile,
+            "botName": _bot_display_name(profile) if profile else _host_bot_name(),
+            **descriptor,
         }
 
     @router.get("/codex/status")

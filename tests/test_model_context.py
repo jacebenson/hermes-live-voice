@@ -274,6 +274,8 @@ DELEGATION
   // Preview prompt construction and both outbound formats; no media APIs run.
   for (const eng of ['codex', 'realtime']) {
     const voice = 'cove';
+    // the preview slice reads the engine registry entry computed by _pvGenerate
+    const def = { session: eng === 'codex' ? 'codexlive' : 'realtime' };
     PREVIEW
     const message = messages.at(eng === 'codex' ? -1 : -2);
     const text = (message.content || message.item.content)[0].text;
