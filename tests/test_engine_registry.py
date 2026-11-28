@@ -110,7 +110,7 @@ def _normalize_ns() -> dict:
 
 def test_registry_keeps_codex_and_hermes_unchanged():
     registry = _assign("_ENGINES")
-    assert list(registry) == ["codex", "hermes", "gemini"]
+    assert list(registry) == ["codex", "hermes", "gemini", "local"]
     codex, hermes = registry["codex"], registry["hermes"]
     assert (codex["transport"], codex["session"]) == ("webrtc", "codexlive")
     assert codex["default_voice"] == "cove"
@@ -119,6 +119,14 @@ def test_registry_keeps_codex_and_hermes_unchanged():
     assert (hermes["transport"], hermes["session"]) == ("webrtc", "realtime")
     assert hermes["default_voice"] == "marin"
     assert hermes["credential_env"] == ()
+
+
+def test_local_registry_entry_requires_no_cloud_credentials():
+    local = _assign("_ENGINES")["local"]
+    assert (local["transport"], local["session"]) == ("http", "local")
+    assert local["default_voice"] == "default"
+    assert local["voices"] == ["default"]
+    assert local["credential_env"] == ()
 
 
 def test_hermes_registry_voices_match_talk_config_order():
@@ -150,9 +158,11 @@ def test_client_registry_preserves_existing_voice_behaviour():
         " alias: engineDef('realtime').id, unknown: engineDef('bogus').id, blank: engineDef('').id,"
         " codexGroups: voiceGroupsFor('codex').length,"
         " hermesIds: voiceGroupsFor('hermes')[0].voices.map(function(v){return v.id}),"
-        " geminiVoices: voiceGroupsFor('gemini')[0].voices.length})"
+        " geminiVoices: voiceGroupsFor('gemini')[0].voices.length,"
+        " localVoice: effVoiceFor('local','anything'),"
+        " localVoices: voiceGroupsFor('local')[0].voices.length})"
     )
-    assert data["ids"] == ["codex", "hermes", "gemini"]
+    assert data["ids"] == ["codex", "hermes", "gemini", "local"]
     assert data["codexMiko"] == "miko" and data["codexBad"] == "cove"
     assert data["hermesMiko"] == "marin" and data["hermesBad"] == "marin"
     assert data["geminiKore"] == "Kore" and data["geminiForeign"] == "Kore"
@@ -162,6 +172,7 @@ def test_client_registry_preserves_existing_voice_behaviour():
     assert data["codexGroups"] == 9
     assert data["hermesIds"] == ["alloy", "ballad", "cedar", "echo", "marin", "sage", "shimmer", "verse"]
     assert data["geminiVoices"] == 30
+    assert data["localVoice"] == "default" and data["localVoices"] == 1
 
 
 def test_engine_descriptor_is_secret_free_and_reports_configuration():
@@ -353,3 +364,116 @@ def test_no_google_api_key_literal_is_committed():
     # the header name is documented; only a literal value would be a leak
     assert "x-goog-api-key" in source
     assert "GEMINI_API_KEY" in source and "GOOGLE_API_KEY" in source
+
+
+def test_gemini_ws_decoder_handles_binary_and_text_frames():
+    """Gemini Live sends JSON inside binary WebSocket frames (ArrayBuffer)."""
+    source = PLUGIN_JS.read_text(encoding="utf-8")
+    start = source.index("const _wsTextDecoder = ")
+    end = source.index("\nasync function startGeminiLive", start)
+    script = source[start:end] + """
+const enc = new TextEncoder();
+const ab = enc.encode('{"setupComplete":{}}').buffer;
+const u8 = enc.encode('{"serverContent":{"turnComplete":true}}');
+console.log(JSON.stringify({
+  fromArrayBuffer: _decodeWsFrame(ab),
+  fromUint8Array: _decodeWsFrame(u8),
+  fromString: _decodeWsFrame('{"goAway":{}}'),
+  fromInvalid: _decodeWsFrame('not-json'),
+  fromEmpty: _decodeWsFrame(new ArrayBuffer(0)),
+}));
+"""
+    result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    data = json.loads(result.stdout)
+    assert data["fromArrayBuffer"] == {"setupComplete": {}}
+    assert data["fromUint8Array"] == {"serverContent": {"turnComplete": True}}
+    assert data["fromString"] == {"goAway": {}}
+    assert data["fromInvalid"] is None
+    assert data["fromEmpty"] is None
+
+
+def test_gemini_client_guards_setup_order_and_model_prefix():
+    source = PLUGIN_JS.read_text(encoding="utf-8")
+    fn = source[source.index("async function startGeminiLive"):source.index("function _wavFromPcm16")]
+    assert "_decodeWsFrame(ev.data)" in fn
+    assert "if (!setupDone || mutedNow || !data.pcm) return" in fn
+    assert "startsWith('models/')" in fn
+    assert "if (outCtx.state === 'suspended')" in fn
+
+
+def test_local_wav_encoder_builds_valid_pcm16_riff_header():
+    source = PLUGIN_JS.read_text(encoding="utf-8")
+    start = source.index("function _wavFromPcm16")
+    end = source.index("\nasync function startLocalLive", start)
+    script = source[start:end] + """
+const c1 = new Int16Array([0, 16384, -16384]).buffer;
+const c2 = new Int16Array([32767]).buffer;
+const wav = _wavFromPcm16([c1, c2], 16000);
+const view = new DataView(wav);
+const tag = (off) => String.fromCharCode(view.getUint8(off), view.getUint8(off+1), view.getUint8(off+2), view.getUint8(off+3));
+console.log(JSON.stringify({
+  byteLength: wav.byteLength,
+  riff: tag(0),
+  wave: tag(8),
+  fmt: tag(12),
+  data: tag(36),
+  pcmFormat: view.getUint16(20, true),
+  channels: view.getUint16(22, true),
+  sampleRate: view.getUint32(24, true),
+  bitsPerSample: view.getUint16(34, true),
+  dataBytes: view.getUint32(40, true),
+  sample1: view.getInt16(46, true),
+  sample3: view.getInt16(50, true),
+}));
+"""
+    result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    data = json.loads(result.stdout)
+    assert data["byteLength"] == 44 + 8
+    assert (data["riff"], data["wave"], data["fmt"], data["data"]) == ("RIFF", "WAVE", "fmt ", "data")
+    assert data["pcmFormat"] == 1 and data["channels"] == 1
+    assert data["sampleRate"] == 16000 and data["bitsPerSample"] == 16
+    assert data["dataBytes"] == 8
+    assert data["sample1"] == 16384 and data["sample3"] == 32767
+
+
+def test_local_llm_target_prefers_env_then_llamacpp(tmp_path):
+    ns = load_unit(PLUGIN_API, "_local_llm_target")
+    ns.update(
+        os=SimpleNamespace(environ={"LOCAL_VOICE_LLM_URL": "http://127.0.0.1:9999/v1/", "LOCAL_VOICE_LLM_MODEL": "my-local"}),
+        talk_config=SimpleNamespace(get_hermes_home=lambda: tmp_path),
+    )
+    hit = ns["_local_llm_target"]()
+    assert hit["base_url"] == "http://127.0.0.1:9999/v1"
+    assert hit["model"] == "my-local"
+    assert hit["source"] == "env"
+
+    llama = tmp_path / "runtimes" / "llamacpp"
+    llama.mkdir(parents=True)
+    (llama / "server.json").write_text(json.dumps({"base_url": "http://127.0.0.1:18434/v1", "api_key": "k"}), encoding="utf-8")
+    (llama / "presets.ini").write_text("[Qwen3.8-27B]\nctx-size = 32768\n", encoding="utf-8")
+    ns["os"] = SimpleNamespace(environ={})
+    hit2 = ns["_local_llm_target"]()
+    assert hit2 == {"base_url": "http://127.0.0.1:18434/v1", "model": "Qwen3.8-27B", "api_key": "k", "source": "llamacpp"}
+
+
+def test_local_chat_route_answers_503_when_no_local_llm_found():
+    ns = load_unit(PLUGIN_API, "local_chat")
+
+    class Request:
+        async def json(self):
+            return {"messages": [{"role": "user", "content": "hello"}]}
+
+    def boom(*_args):
+        raise RuntimeError("LOCAL_LLM_UNAVAILABLE: no local LLM server found.")
+
+    ns.update(
+        HTTPException=HTTPException,
+        _profile_home=lambda profile: Path("/tmp"),
+        _local_chat_turn=boom,
+    )
+    with pytest.raises(HTTPException) as excinfo:
+        asyncio.run(ns["local_chat"](Request()))
+    assert excinfo.value.status_code == 503
+    assert "LOCAL_LLM_UNAVAILABLE" in excinfo.value.detail

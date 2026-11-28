@@ -6,9 +6,13 @@ y gestión de la sesión Codex OAuth (estado, login device-code, logout).
 
 Routes (mounted at /api/plugins/talk-desktop/):
   GET  /status              → auth codex ok? profile list? modelo/voz configuradas? engines
-  GET  /engines             → registro de motores de voz (codex, hermes, gemini) sin secretos
+  GET  /engines             → registro de motores de voz (codex, hermes, gemini, local) sin secretos
   POST /session             → {profile?, voice?} → descriptor efímero (to_wire)
   POST /gemini/session      → {profile?, voice?, language?} → token efímero + URL WebSocket de Gemini Live
+  GET  /local/status        → estado del motor local (STT/TTS/LLM locales disponibles)
+  POST /local/transcribe    → {audio(base64 WAV), mimeType?, language?} → transcripción local (Hermes STT)
+  POST /local/chat          → {messages, profile?, language?} → respuesta de LLM local (fallback sin chat)
+  POST /local/speak         → {text, voice?} → audio sintetizado local (Hermes TTS) en base64
   GET  /codex/status        → estado de la sesión Codex (sin secretos) + login en curso
   POST /codex/login/start   → inicia `codex login --device-auth` (URL + código para el usuario)
   POST /codex/login/cancel  → cancela un login pendiente
@@ -293,6 +297,16 @@ _ENGINES: dict[str, dict] = {
         "default_voice": "Kore",
         "credential_env": ("GOOGLE_API_KEY", "GEMINI_API_KEY"),
     },
+    "local": {
+        "id": "local",
+        "label": "Local (Hermes STT + TTS)",
+        "transport": "http",
+        "session": "local",
+        "model": "local",
+        "voices": ["default"],
+        "default_voice": "default",
+        "credential_env": (),
+    },
 }
 
 # Alias kept for the old quota fallback that persisted engine "realtime".
@@ -493,6 +507,283 @@ def _resolve_gemini_voice(requested: str | None) -> str:
         if name.lower() == voice.lower():
             return name
     raise HTTPException(status_code=400, detail=f"voice '{voice}' is not a Gemini Live voice")
+
+
+# ── local voice engine (Hermes local STT + TTS + optional local LLM) ─────────
+
+_LOCAL_MAX_AUDIO_BYTES = 25 * 1024 * 1024
+_LOCAL_AUDIO_EXT = {
+    "audio/wav": ".wav",
+    "audio/wave": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/webm": ".webm",
+    "audio/ogg": ".ogg",
+    "audio/mpeg": ".mp3",
+    "audio/mp4": ".m4a",
+}
+_LOCAL_MIME_BY_EXT = {
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+    ".webm": "audio/webm",
+    ".m4a": "audio/mp4",
+}
+
+
+def _local_ext_for_mime(mime_type: str | None) -> str:
+    norm = str(mime_type or "audio/wav").split(";", 1)[0].strip().lower()
+    return _LOCAL_AUDIO_EXT.get(norm, ".wav")
+
+
+def _local_llm_target() -> dict | None:
+    """Resolve an optional local OpenAI-compatible chat endpoint (no cloud fallback).
+
+    Priority:
+      1. LOCAL_VOICE_LLM_URL (+ optional LOCAL_VOICE_LLM_MODEL / LOCAL_VOICE_LLM_API_KEY)
+      2. ~/.hermes/runtimes/llamacpp/server.json (+ first section of presets.ini)
+      3. ~/.hermes/config.yaml providers.* entries pointing at 127.0.0.1 / localhost
+    """
+    env_url = (os.environ.get("LOCAL_VOICE_LLM_URL") or "").strip().rstrip("/")
+    if env_url:
+        return {
+            "base_url": env_url,
+            "model": (os.environ.get("LOCAL_VOICE_LLM_MODEL") or "").strip() or "local",
+            "api_key": (os.environ.get("LOCAL_VOICE_LLM_API_KEY") or "").strip() or "local",
+            "source": "env",
+        }
+    home = talk_config.get_hermes_home()
+    llama_dir = home / "runtimes" / "llamacpp"
+    server_json = llama_dir / "server.json"
+    if server_json.is_file():
+        try:
+            data = json.loads(server_json.read_text(encoding="utf-8"))
+            base_url = str((data or {}).get("base_url") or "").strip().rstrip("/")
+            if base_url:
+                model = (os.environ.get("LOCAL_VOICE_LLM_MODEL") or "").strip()
+                if not model:
+                    presets = llama_dir / "presets.ini"
+                    if presets.is_file():
+                        for line in presets.read_text(encoding="utf-8", errors="replace").splitlines():
+                            s = line.strip()
+                            if s.startswith("[") and s.endswith("]") and len(s) > 2:
+                                model = s[1:-1].strip()
+                                break
+                return {
+                    "base_url": base_url,
+                    "model": model or "local",
+                    "api_key": str((data or {}).get("api_key") or "").strip() or "local",
+                    "source": "llamacpp",
+                }
+        except Exception:  # noqa: BLE001
+            pass
+    cfg_path = home / "config.yaml"
+    if cfg_path.is_file():
+        try:
+            import yaml
+
+            cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+            providers = cfg.get("providers") or {}
+            if isinstance(providers, dict):
+                for name, entry in providers.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    base_url = str(entry.get("base_url") or "").strip().rstrip("/")
+                    if base_url.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]")):
+                        return {
+                            "base_url": base_url,
+                            "model": str(entry.get("model") or name or "local").strip(),
+                            "api_key": str(entry.get("api_key") or "local").strip() or "local",
+                            "source": f"config:{name}",
+                        }
+        except Exception:  # noqa: BLE001
+            pass
+    return None
+
+
+def _local_post_json(url: str, payload: dict, api_key: str = "", timeout: float = 60.0) -> dict:
+    """POST JSON to a local server without following redirects."""
+    import urllib.error
+    import urllib.request
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+            return None
+
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    request = urllib.request.Request(
+        url, data=json.dumps(payload).encode("utf-8"), method="POST", headers=headers,
+    )
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", "replace")[:300]
+        except Exception:  # noqa: BLE001
+            pass
+        raise RuntimeError(_redact(f"Local LLM failed ({exc.code}): {detail}", api_key)) from None
+    except urllib.error.URLError as exc:
+        raise RuntimeError(_redact(f"Local LLM unreachable: {exc.reason}", api_key)) from None
+
+
+def _local_status_info() -> dict:
+    stt_url = (os.environ.get("LOCAL_VOICE_STT_URL") or "").strip()
+    tts_url = (os.environ.get("LOCAL_VOICE_TTS_URL") or "").strip()
+    stt_backend = "url" if stt_url else None
+    tts_provider = "url" if tts_url else None
+    if not stt_backend:
+        try:
+            from tools import transcription_tools
+
+            stt_backend = transcription_tools._detect_local_backend() or transcription_tools._get_provider(
+                transcription_tools._load_stt_config()
+            )
+        except Exception:  # noqa: BLE001
+            stt_backend = None
+    if not tts_provider:
+        try:
+            from tools import tts_tool
+
+            tts_provider = tts_tool._get_provider(tts_tool._load_tts_config())
+        except Exception:  # noqa: BLE001
+            tts_provider = None
+    llm = _local_llm_target()
+    return {
+        "ok": True,
+        "stt": {"available": bool(stt_backend), "backend": stt_backend},
+        "tts": {"available": bool(tts_provider), "provider": tts_provider},
+        "llm": {
+            "available": llm is not None,
+            "model": llm["model"] if llm else None,
+            "source": llm["source"] if llm else None,
+        },
+    }
+
+
+def _local_transcribe_bytes(audio_bytes: bytes, mime_type: str | None = "audio/wav") -> dict:
+    """Transcribe local audio bytes via Hermes's configured STT (default: local faster-whisper)."""
+    import tempfile
+
+    if not audio_bytes:
+        return {"ok": True, "transcript": "", "provider": "local"}
+    if len(audio_bytes) > _LOCAL_MAX_AUDIO_BYTES:
+        raise ValueError("Audio payload exceeds 25 MiB limit")
+    ext = _local_ext_for_mime(mime_type)
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(prefix="hermes-local-voice-", suffix=ext, delete=False) as fh:
+            fh.write(audio_bytes)
+            tmp_path = fh.name
+        from tools.voice_mode import transcribe_recording
+
+        result = transcribe_recording(tmp_path)
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    if not isinstance(result, dict):
+        raise RuntimeError("Local STT returned an invalid response")
+    if not result.get("success"):
+        err = str(result.get("error") or "Local transcription failed")
+        if "empty transcript" in err.lower():
+            return {"ok": True, "transcript": "", "provider": result.get("provider") or "local"}
+        raise RuntimeError(err[:300])
+    return {
+        "ok": True,
+        "transcript": str(result.get("transcript") or "").strip(),
+        "provider": result.get("provider") or "local",
+    }
+
+
+def _local_speak_text(text: str, voice: str | None = None) -> dict:
+    """Synthesize speech via Hermes's configured TTS provider and return base64 audio."""
+    import base64
+
+    clean = str(text or "").strip()
+    if not clean:
+        raise ValueError("text is required")
+    from tools.tts_tool import text_to_speech_tool
+
+    voice_arg = str(voice or "").strip()
+    kwargs = {}
+    if voice_arg and voice_arg.lower() != "default":
+        kwargs["voice"] = voice_arg
+    raw = text_to_speech_tool(clean[:1500], **kwargs)
+    result = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(result, dict) or not result.get("success"):
+        err = (result.get("error") if isinstance(result, dict) else None) or "Local TTS synthesis failed"
+        raise RuntimeError(str(err)[:300])
+    file_path = str(result.get("file_path") or "").strip()
+    if not file_path or not os.path.isfile(file_path):
+        raise RuntimeError("Local TTS produced no audio file")
+    try:
+        audio_bytes = Path(file_path).read_bytes()
+    finally:
+        try:
+            os.unlink(file_path)
+        except OSError:
+            pass
+    ext = Path(file_path).suffix.lower()
+    mime_type = _LOCAL_MIME_BY_EXT.get(ext, "audio/wav")
+    return {
+        "ok": True,
+        "audio": base64.b64encode(audio_bytes).decode("ascii"),
+        "mimeType": mime_type,
+        "provider": result.get("provider") or "local",
+    }
+
+
+def _local_chat_turn(
+    messages: list[dict], profile: str | None = None, language: str | None = "en"
+) -> dict:
+    """Run one conversational turn against a local OpenAI-compatible LLM server."""
+    target = _local_llm_target()
+    if target is None:
+        raise RuntimeError(
+            "LOCAL_LLM_UNAVAILABLE: no local LLM server found. Enable 'Work in the chat' with an open "
+            "Hermes chat, or set LOCAL_VOICE_LLM_URL to a local OpenAI-compatible server."
+        )
+    language = _normalize_language(language)
+    system_prompt = _codexlive_persona(profile, language)
+    wire_messages: list[dict] = [{"role": "system", "content": system_prompt}]
+    for item in (messages or [])[-16:]:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").strip().lower()
+        content = str(item.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            wire_messages.append({"role": role, "content": content[:4000]})
+    if len(wire_messages) == 1:
+        raise ValueError("messages must contain at least one user message")
+    url = target["base_url"]
+    if not url.endswith("/chat/completions"):
+        url = url + "/chat/completions"
+    doc = _local_post_json(
+        url,
+        {"model": target["model"], "messages": wire_messages, "temperature": 0.7, "max_tokens": 300},
+        api_key=target["api_key"],
+    )
+    choices = (doc or {}).get("choices") or []
+    reply = ""
+    if choices and isinstance(choices[0], dict):
+        msg = choices[0].get("message") or {}
+        reply = str(msg.get("content") or "").strip()
+    if not reply:
+        raise RuntimeError("Local LLM returned an empty reply")
+    return {
+        "ok": True,
+        "reply": reply,
+        "model": target["model"],
+        "source": target["source"],
+        "botName": _bot_display_name(profile) if profile else _host_bot_name(),
+    }
 
 
 _SEND_TO_CHAT_DESC = (
@@ -925,6 +1216,82 @@ if router is not None:
             "botName": _bot_display_name(profile) if profile else _host_bot_name(),
             **descriptor,
         }
+
+    @router.get("/local/status")
+    async def local_status() -> dict:
+        """Report local STT/TTS/LLM readiness without touching cloud services."""
+        return await asyncio.to_thread(_local_status_info)
+
+    @router.post("/local/transcribe")
+    async def local_transcribe(request: Request) -> dict:
+        """Transcribe a captured utterance using Hermes's configured local STT."""
+        import base64
+
+        body = {}
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = {}
+        raw_audio = str(body.get("audio") or "").strip()
+        if not raw_audio:
+            raise HTTPException(status_code=400, detail="audio is required")
+        if raw_audio.startswith("data:") and "," in raw_audio:
+            raw_audio = raw_audio.split(",", 1)[1]
+        try:
+            audio_bytes = base64.b64decode(raw_audio, validate=True)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail="audio is not valid base64") from exc
+        try:
+            return await asyncio.to_thread(
+                _local_transcribe_bytes, audio_bytes, body.get("mimeType")
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=str(exc)[:300]) from exc
+
+    @router.post("/local/chat")
+    async def local_chat(request: Request) -> dict:
+        """Fallback conversational turn against a local OpenAI-compatible LLM."""
+        body = {}
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = {}
+        profile = str(body.get("profile") or "").strip() or None
+        if profile and _profile_home(profile) is None:
+            raise HTTPException(status_code=400, detail=f"perfil '{profile}' no existe")
+        messages = body.get("messages")
+        if not isinstance(messages, list):
+            raise HTTPException(status_code=400, detail="messages must be a list")
+        try:
+            return await asyncio.to_thread(
+                _local_chat_turn, messages, profile, body.get("language")
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            msg = str(exc)
+            code = 503 if msg.startswith("LOCAL_LLM_UNAVAILABLE:") else 502
+            raise HTTPException(status_code=code, detail=msg[:300]) from exc
+
+    @router.post("/local/speak")
+    async def local_speak(request: Request) -> dict:
+        """Synthesize reply speech using Hermes's configured local TTS provider."""
+        body = {}
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = {}
+        text = str(body.get("text") or "").strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="text is required")
+        try:
+            return await asyncio.to_thread(_local_speak_text, text, body.get("voice"))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=str(exc)[:300]) from exc
 
     @router.get("/codex/status")
     async def codex_status() -> dict:
